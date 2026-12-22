@@ -30,11 +30,8 @@ Home Assistant.
 
 ## Verified hardware
 
-- Thermia iTec ECO Total HQ
-- Thermia iTec Eco 8
 - Thermia iTec Eco 5
 - Waveshare ESP32-S3-RS485-CAN
-- Waveshare ESP32-S3-RS485-CAN-U
 
 ### Tested configuration
 
