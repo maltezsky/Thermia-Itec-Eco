@@ -1,0 +1,707 @@
+# =============================================================================
+# Thermia iTec Eco - local online-gateway (0x0F) emulation: Home Assistant entities.
+# ESPHome package; the bus side lives in thermia_gateway.h.
+#
+# Needs in secrets.yaml:
+#   thermia_gateway_key: "BC6725DC 41839788 ED7ACDF7 CA3393A4"
+#
+# First session: turn "GW Emulation" ON, then switch the heat pump off and on at the
+# breaker (the challenge only comes in the first ~21 s after power-up).
+# =============================================================================
+
+substitutions:
+  gateway_key: !secret thermia_gateway_key
+
+esphome:
+  includes:
+    - gateway/thermia_gateway.h
+
+# Controller clock source = Home Assistant's time (kept accurate by HA/NTP).
+time:
+  - platform: homeassistant
+    id: ha_time
+    # "Auto Clock Sync" ON: keep the heat-pump clock in step once a day at 03:30. Calendar
+    # schedules run on the pump clock, so this keeps your Hot Water Block times accurate.
+    on_time:
+      - seconds: 0
+        minutes: 30
+        hours: 3
+        then:
+          - if:
+              condition:
+                switch.is_on: thermia_gw_auto_clock
+              then:
+                - lambda: |-
+                    auto t = id(ha_time).now();
+                    if (t.is_valid())
+                      tgw::G.request_set_clock(t.second, t.minute, t.hour, t.day_of_month, t.month,
+                                               t.year, millis());
+
+# "Auto Clock Sync" ON: also sync once each time a gateway session goes live (after a pump
+# restart or when emulation is switched on), so the clock is right without waiting for 03:30.
+interval:
+  - interval: 30s
+    then:
+      - lambda: |-
+          static bool was_live = false;
+          const bool live = tgw::G.session_live(millis());
+          if (live && !was_live && id(thermia_gw_auto_clock).state) {
+            auto t = id(ha_time).now();
+            if (t.is_valid())
+              tgw::G.request_set_clock(t.second, t.minute, t.hour, t.day_of_month, t.month,
+                                       t.year, millis());
+          }
+          was_live = live;
+
+# Manual clock: type the date and time, e.g. 21.12.2026 14:05, and it is written at once.
+text:
+  - platform: template
+    name: "Set Clock (DD.MM.YYYY HH:MM)"
+    id: thermia_gw_manual_clock
+    icon: "mdi:clock-edit"
+    mode: text
+    min_length: 0
+    max_length: 16
+    optimistic: true
+    set_action:
+      - lambda: |-
+          unsigned d = 0, mo = 0, y = 0, h = 0, mi = 0;
+          if (sscanf(x.c_str(), "%u.%u.%u %u:%u", &d, &mo, &y, &h, &mi) != 5) {
+            ESP_LOGW("thermia_gw", "Set Clock: '%s' is not DD.MM.YYYY HH:MM", x.c_str());
+            return;
+          }
+          tgw::G.request_set_clock(0, uint8_t(mi), uint8_t(h), uint8_t(d), uint8_t(mo),
+                                   uint16_t(y), millis());
+
+# Writes the Hot Water Block schedule (enable=false clears it). Day mask: bit0 Monday .. bit6
+# Sunday (PROTOCOL 12). Change days or times, then press "Hot Water Block Apply Now".
+script:
+  - id: thermia_gw_dhw_block_apply
+    mode: single
+    parameters:
+      enable: bool
+    then:
+      - lambda: |-
+          const uint8_t mask =
+                (id(thermia_gw_dhw_day_mon).state ? 0x01 : 0) |
+                (id(thermia_gw_dhw_day_tue).state ? 0x02 : 0) |
+                (id(thermia_gw_dhw_day_wed).state ? 0x04 : 0) |
+                (id(thermia_gw_dhw_day_thu).state ? 0x08 : 0) |
+                (id(thermia_gw_dhw_day_fri).state ? 0x10 : 0) |
+                (id(thermia_gw_dhw_day_sat).state ? 0x20 : 0) |
+                (id(thermia_gw_dhw_day_sun).state ? 0x40 : 0);
+          if (enable && mask == 0) {
+            ESP_LOGW("thermia_gw", "Hot Water Block: no day selected, nothing written");
+            return;
+          }
+          tgw::G.request_dhw_block(enable,
+            (uint8_t) id(thermia_gw_dhw_block_start_h).state, (uint8_t) id(thermia_gw_dhw_block_start_m).state,
+            (uint8_t) id(thermia_gw_dhw_block_stop_h).state,  (uint8_t) id(thermia_gw_dhw_block_stop_m).state,
+            enable ? mask : 0x7F, millis());
+
+switch:
+  - platform: template
+    id: thermia_gw_auto_clock
+    name: "Auto Clock Sync"
+    icon: "mdi:clock-check-outline"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: thermia_gateway_enabled
+    name: "GW Emulation (0x0F)"
+    icon: "mdi:lan-connect"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  - platform: template
+    id: thermia_gateway_writes
+    name: "GW Writes Allowed"
+    icon: "mdi:pencil-lock"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  # Register 1070 (0x042E), confirmed on iTec Eco. Compressor hot water as usual; the
+  # immersion heater stays a fallback under the controller's own rules.
+  - platform: template
+    id: thermia_gw_hot_water
+    name: "Hot Water"
+    icon: "mdi:water-boiler"
+    lambda: |-
+      if (!tgw::G.has(1070)) return {};
+      return tgw::G.get(1070) == 1;
+    turn_on_action:
+      - lambda: "tgw::G.request_write(0x042E, 1, millis());"
+    turn_off_action:
+      - lambda: "tgw::G.request_write(0x042E, 0, millis());"
+
+  # Cooling on/off, register 1090 (0x0442). Needs the unit to be cooling-capable
+  # (installation cooling mode 1352 = 2); otherwise the write just toggles a hidden menu.
+  - platform: template
+    id: thermia_gw_cooling
+    name: "Cooling"
+    icon: "mdi:snowflake"
+    lambda: |-
+      if (!tgw::G.has(1090)) return {};
+      return tgw::G.get(1090) == 1;
+    turn_on_action:
+      - lambda: "tgw::G.request_write(0x0442, 1, millis());"
+    turn_off_action:
+      - lambda: "tgw::G.request_write(0x0442, 0, millis());"
+
+  # DHW block schedule: calendar function F1, records 0+1 on page 0x055A. Writes a weekly
+  # window on the days switched on ("Hot Water Block Monday".."Sunday") from Start to Stop; a window that
+  # crosses midnight is split automatically. OFF clears both records.
+  - platform: template
+    id: thermia_gw_dhw_block_schedule
+    name: "Hot Water Block Schedule"
+    icon: "mdi:calendar-lock"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - script.execute:
+          id: thermia_gw_dhw_block_apply
+          enable: true
+    turn_off_action:
+      - script.execute:
+          id: thermia_gw_dhw_block_apply
+          enable: false
+
+  - platform: template
+    id: thermia_gw_dhw_day_mon
+    name: "Hot Water Block Monday"
+    icon: "mdi:calendar-week"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: thermia_gw_dhw_day_tue
+    name: "Hot Water Block Tuesday"
+    icon: "mdi:calendar-week"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: thermia_gw_dhw_day_wed
+    name: "Hot Water Block Wednesday"
+    icon: "mdi:calendar-week"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: thermia_gw_dhw_day_thu
+    name: "Hot Water Block Thursday"
+    icon: "mdi:calendar-week"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: thermia_gw_dhw_day_fri
+    name: "Hot Water Block Friday"
+    icon: "mdi:calendar-week"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: thermia_gw_dhw_day_sat
+    name: "Hot Water Block Saturday"
+    icon: "mdi:calendar-week"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: thermia_gw_dhw_day_sun
+    name: "Hot Water Block Sunday"
+    icon: "mdi:calendar-week"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+number:
+  - platform: template
+    name: "Cooling Target Temp"
+    icon: "mdi:thermometer-low"
+    unit_of_measurement: "°C"
+    min_value: 10
+    max_value: 28
+    step: 1
+    mode: box
+    lambda: |-
+      if (!tgw::G.has(1091)) return {};
+      return float(tgw::G.get(1091));
+    set_action:
+      - lambda: "tgw::G.request_write(0x0443, (uint16_t) x, millis());"
+
+  - platform: template
+    id: thermia_gw_dhw_block_start_h
+    name: "Hot Water Block Start Hour"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: 7
+    min_value: 0
+    max_value: 23
+    step: 1
+    mode: box
+
+  - platform: template
+    id: thermia_gw_dhw_block_start_m
+    name: "Hot Water Block Start Minute"
+    icon: "mdi:clock-start"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 59
+    step: 1
+    mode: box
+
+  - platform: template
+    id: thermia_gw_dhw_block_stop_h
+    name: "Hot Water Block Stop Hour"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: 21
+    min_value: 0
+    max_value: 23
+    step: 1
+    mode: box
+
+  - platform: template
+    id: thermia_gw_dhw_block_stop_m
+    name: "Hot Water Block Stop Minute"
+    icon: "mdi:clock-end"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 59
+    step: 1
+    mode: box
+
+button:
+  - platform: template
+    name: "Hot Water Block Apply Now"
+    icon: "mdi:calendar-sync"
+    entity_category: config
+    on_press:
+      - script.execute:
+          id: thermia_gw_dhw_block_apply
+          enable: !lambda "return id(thermia_gw_dhw_block_schedule).state;"
+
+  - platform: template
+    name: "GW Refresh Settings"
+    icon: "mdi:refresh"
+    entity_category: config
+    on_press:
+      - lambda: "tgw::G.request_read_all(millis());"
+
+  - platform: template
+    name: "GW Clear Foreign Lock"
+    icon: "mdi:lock-reset"
+    entity_category: config
+    on_press:
+      - lambda: "tgw::G.clear_foreign();"
+
+  - platform: template
+    name: "Sync Clock from HA Now"
+    icon: "mdi:clock-check"
+    on_press:
+      - lambda: |-
+          auto t = id(ha_time).now();
+          if (t.is_valid())
+            tgw::G.request_set_clock(t.second, t.minute, t.hour, t.day_of_month, t.month,
+                                     t.year, millis());
+
+text_sensor:
+  - platform: template
+    name: "GW Status"
+    icon: "mdi:lan"
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: "return tgw::G.status(millis());"
+
+  # Active alarms now (decoded from page 085F, registers 2143..2147). "none" = no active alarm.
+  - platform: template
+    name: "Active Alarms"
+    icon: "mdi:alert-circle"
+    update_interval: 10s
+    lambda: "return tgw::G.active_alarms();"
+
+  # Pump alarm history (page 0884, 8 records, newest first) - the same list as the display's
+  # alarm menu. "code" is a raw word, not the alarm type (type is not known on the bus).
+  - platform: template
+    name: "Alarm History 1"
+    icon: "mdi:history"
+    update_interval: 60s
+    lambda: "return tgw::G.alarm_history_entry(0);"
+  - platform: template
+    name: "Alarm History 2"
+    icon: "mdi:history"
+    update_interval: 60s
+    lambda: "return tgw::G.alarm_history_entry(1);"
+  - platform: template
+    name: "Alarm History 3"
+    icon: "mdi:history"
+    update_interval: 60s
+    lambda: "return tgw::G.alarm_history_entry(2);"
+  - platform: template
+    name: "Alarm History 4"
+    icon: "mdi:history"
+    update_interval: 60s
+    lambda: "return tgw::G.alarm_history_entry(3);"
+  - platform: template
+    name: "Alarm History 5"
+    icon: "mdi:history"
+    update_interval: 60s
+    lambda: "return tgw::G.alarm_history_entry(4);"
+  - platform: template
+    name: "Alarm History 6"
+    icon: "mdi:history"
+    update_interval: 60s
+    lambda: "return tgw::G.alarm_history_entry(5);"
+  - platform: template
+    name: "Alarm History 7"
+    icon: "mdi:history"
+    update_interval: 60s
+    lambda: "return tgw::G.alarm_history_entry(6);"
+  - platform: template
+    name: "Alarm History 8"
+    icon: "mdi:history"
+    update_interval: 60s
+    lambda: "return tgw::G.alarm_history_entry(7);"
+
+  # The heat pump's own clock (page 0x06EA: sec,min,hour,day,month,year-2000,weekday).
+  - platform: template
+    name: "GW Pump Clock"
+    icon: "mdi:clock"
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(0x06EA)) return {};
+      char buf[32];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u:%02u",
+               unsigned(tgw::G.get(0x06ED)), unsigned(tgw::G.get(0x06EE)),
+               unsigned(2000 + tgw::G.get(0x06EF)), unsigned(tgw::G.get(0x06EC)),
+               unsigned(tgw::G.get(0x06EB)), unsigned(tgw::G.get(0x06EA)));
+      return {std::string(buf)};
+
+  - platform: template
+    name: "GW Last Write"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: "return tgw::G.last_write_result();"
+
+  - platform: template
+    name: "GW Hot Water Mode"
+    icon: "mdi:water-thermometer"
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(1071)) return {};
+      switch (tgw::G.get(1071)) {
+        case 0: return {"Comfort"};
+        case 1: return {"Eco"};
+        case 2: return {"Super Eco"};
+        default: return {"Unknown " + to_string(tgw::G.get(1071))};
+      }
+
+  - platform: template
+    name: "GW Cooling Mode (installation)"
+    icon: "mdi:snowflake-check"
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(1352)) return {};
+      switch (tgw::G.get(1352)) {
+        case 0: return {"Off / not configured"};
+        case 2: return {"Active (cooling available)"};
+        default: return {"Unknown " + to_string(tgw::G.get(1352))};
+      }
+
+  - platform: template
+    name: "GW Operation Mode"
+    icon: "mdi:heat-pump"
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(1363)) return {};
+      switch (tgw::G.get(1363)) {
+        case 0: return {"Off"};
+        case 1: return {"Auto"};
+        case 2: return {"Compressor"};
+        case 3: return {"Aux heater only"};
+        case 4: return {"Hot water"};
+        default: return {"Unknown " + to_string(tgw::G.get(1363))};
+      }
+
+# ---------------------------------------------------------------------------
+# Alarm history (runtime page 0884 = registers 2180..2239).
+# Layout per Korsberg/thermia-itec-dcm-esphome docs/alarms.md (522 captures):
+# 8 records of 7 words [code, 0, minute, hour, day, month, year-2000], newest
+# first; the last 4 words hold the hour of a 9th record only.
+# NOTE: word 0 is NOT the event type (same value seen for different panel
+# texts), so it is shown raw as "code N". Read-only: the controller publishes
+# this page and there is no mailbox push bit for runtime pages.
+# ---------------------------------------------------------------------------
+  - platform: template
+    name: "GW Alarm History 1"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      const uint16_t base = 2180 + 7 * 0;
+      if (!tgw::G.has(base + 4) || !tgw::G.has(base + 5)) return {};
+      const uint16_t day = tgw::G.get(base + 4), month = tgw::G.get(base + 5);
+      if (day == 0 || month == 0) return {"-"};
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u (code %u)",
+               unsigned(day), unsigned(month), unsigned(2000 + tgw::G.get(base + 6)),
+               unsigned(tgw::G.get(base + 3)), unsigned(tgw::G.get(base + 2)),
+               unsigned(tgw::G.get(base)));
+      return {std::string(buf)};
+  - platform: template
+    name: "GW Alarm History 2"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      const uint16_t base = 2180 + 7 * 1;
+      if (!tgw::G.has(base + 4) || !tgw::G.has(base + 5)) return {};
+      const uint16_t day = tgw::G.get(base + 4), month = tgw::G.get(base + 5);
+      if (day == 0 || month == 0) return {"-"};
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u (code %u)",
+               unsigned(day), unsigned(month), unsigned(2000 + tgw::G.get(base + 6)),
+               unsigned(tgw::G.get(base + 3)), unsigned(tgw::G.get(base + 2)),
+               unsigned(tgw::G.get(base)));
+      return {std::string(buf)};
+  - platform: template
+    name: "GW Alarm History 3"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      const uint16_t base = 2180 + 7 * 2;
+      if (!tgw::G.has(base + 4) || !tgw::G.has(base + 5)) return {};
+      const uint16_t day = tgw::G.get(base + 4), month = tgw::G.get(base + 5);
+      if (day == 0 || month == 0) return {"-"};
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u (code %u)",
+               unsigned(day), unsigned(month), unsigned(2000 + tgw::G.get(base + 6)),
+               unsigned(tgw::G.get(base + 3)), unsigned(tgw::G.get(base + 2)),
+               unsigned(tgw::G.get(base)));
+      return {std::string(buf)};
+  - platform: template
+    name: "GW Alarm History 4"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      const uint16_t base = 2180 + 7 * 3;
+      if (!tgw::G.has(base + 4) || !tgw::G.has(base + 5)) return {};
+      const uint16_t day = tgw::G.get(base + 4), month = tgw::G.get(base + 5);
+      if (day == 0 || month == 0) return {"-"};
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u (code %u)",
+               unsigned(day), unsigned(month), unsigned(2000 + tgw::G.get(base + 6)),
+               unsigned(tgw::G.get(base + 3)), unsigned(tgw::G.get(base + 2)),
+               unsigned(tgw::G.get(base)));
+      return {std::string(buf)};
+  - platform: template
+    name: "GW Alarm History 5"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      const uint16_t base = 2180 + 7 * 4;
+      if (!tgw::G.has(base + 4) || !tgw::G.has(base + 5)) return {};
+      const uint16_t day = tgw::G.get(base + 4), month = tgw::G.get(base + 5);
+      if (day == 0 || month == 0) return {"-"};
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u (code %u)",
+               unsigned(day), unsigned(month), unsigned(2000 + tgw::G.get(base + 6)),
+               unsigned(tgw::G.get(base + 3)), unsigned(tgw::G.get(base + 2)),
+               unsigned(tgw::G.get(base)));
+      return {std::string(buf)};
+  - platform: template
+    name: "GW Alarm History 6"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      const uint16_t base = 2180 + 7 * 5;
+      if (!tgw::G.has(base + 4) || !tgw::G.has(base + 5)) return {};
+      const uint16_t day = tgw::G.get(base + 4), month = tgw::G.get(base + 5);
+      if (day == 0 || month == 0) return {"-"};
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u (code %u)",
+               unsigned(day), unsigned(month), unsigned(2000 + tgw::G.get(base + 6)),
+               unsigned(tgw::G.get(base + 3)), unsigned(tgw::G.get(base + 2)),
+               unsigned(tgw::G.get(base)));
+      return {std::string(buf)};
+  - platform: template
+    name: "GW Alarm History 7"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      const uint16_t base = 2180 + 7 * 6;
+      if (!tgw::G.has(base + 4) || !tgw::G.has(base + 5)) return {};
+      const uint16_t day = tgw::G.get(base + 4), month = tgw::G.get(base + 5);
+      if (day == 0 || month == 0) return {"-"};
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u (code %u)",
+               unsigned(day), unsigned(month), unsigned(2000 + tgw::G.get(base + 6)),
+               unsigned(tgw::G.get(base + 3)), unsigned(tgw::G.get(base + 2)),
+               unsigned(tgw::G.get(base)));
+      return {std::string(buf)};
+  - platform: template
+    name: "GW Alarm History 8"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      const uint16_t base = 2180 + 7 * 7;
+      if (!tgw::G.has(base + 4) || !tgw::G.has(base + 5)) return {};
+      const uint16_t day = tgw::G.get(base + 4), month = tgw::G.get(base + 5);
+      if (day == 0 || month == 0) return {"-"};
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%02u.%02u.%04u %02u:%02u (code %u)",
+               unsigned(day), unsigned(month), unsigned(2000 + tgw::G.get(base + 6)),
+               unsigned(tgw::G.get(base + 3)), unsigned(tgw::G.get(base + 2)),
+               unsigned(tgw::G.get(base)));
+      return {std::string(buf)};
+  - platform: template
+    name: "GW Alarm History 9 (hour only)"
+    icon: "mdi:history"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      if (!tgw::G.has(2239)) return {};
+      char buf[32];
+      snprintf(buf, sizeof(buf), "%02u:00", unsigned(tgw::G.get(2239)));
+      return {std::string(buf)};
+
+binary_sensor:
+  - platform: template
+    name: "GW Hot Water Calendar Block Active"
+    icon: "mdi:calendar-lock"
+    lambda: |-
+      if (!tgw::G.has(1467)) return {};
+      return tgw::G.get(1467) == 1;
+
+  - platform: template
+    name: "Alarm Active"
+    device_class: problem
+    icon: "mdi:alert"
+    lambda: |-
+      if (!tgw::G.alarm_words_known()) return {};
+      return tgw::G.any_alarm();
+
+sensor:
+  - platform: template
+    name: "GW Hot Water Start"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(1053)) return {};
+      return float(tgw::G.get(1053));
+
+  - platform: template
+    name: "GW Hot Water Stop (Comfort)"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(1060)) return {};
+      return float(tgw::G.get(1060));
+
+  - platform: template
+    name: "GW Hot Water Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(2129)) return {};
+      return float(tgw::G.get_signed(2129));
+
+  - platform: template
+    name: "GW Top-Up Stop"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(1057)) return {};
+      return float(tgw::G.get(1057));
+
+  - platform: template
+    name: "GW Cooling Active Limit"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(1093)) return {};
+      return float(tgw::G.get(1093));
+
+  - platform: template
+    name: "GW Cooling Operating Time"
+    unit_of_measurement: "h"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      if (!tgw::G.has(2163)) return {};
+      return float(tgw::G.get(2163));
+
+  - platform: template
+    name: "GW Room Temperature Received"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      if (!tgw::G.has(2060)) return {};
+      return float(tgw::G.get_signed(2060)) / 10.0f;
+
+  - platform: template
+    name: "GW Challenges Seen"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: "return float(tgw::G.challenges_seen());"
+
+  - platform: template
+    name: "GW Answers Sent"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: "return float(tgw::G.answers_sent());"
+
+  - platform: template
+    name: "GW Page ACKs Sent"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: "return float(tgw::G.acks_sent());"
+
+  - platform: template
+    name: "GW Mailbox Polls"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: "return float(tgw::G.mailbox_polls());"
