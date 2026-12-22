@@ -36,6 +36,19 @@ Home Assistant.
 - Waveshare ESP32-S3-RS485-CAN
 - Waveshare ESP32-S3-RS485-CAN-U
 
+### Tested configuration
+
+- Heat pump: Thermia iTec Eco 5
+- Display version: 2.4.2
+- Emulation device: Waveshare ESP32-S3-RS485-CAN
+- RJ45 pinout: RJ45 connector to port `123`
+- One RJ45 connector connects to the Thermia heat pump
+- The other end of the RJ45 cable was cut off and wired directly to the Waveshare device
+- Cable standard: T568B (norm B)
+- `white/brown` wire: Waveshare `A+`
+- `white/blue` wire: Waveshare `B-`
+- The Waveshare ESP32-S3-RS485-CAN is powered by USB-C
+
 The ESP32-S3 configuration expects an onboard isolated RS485 transceiver:
 
 | Signal | GPIO |
